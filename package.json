@@ -1,6 +1,6 @@
 {
   "name": "jianjingoffice",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "private": true,
   "description": "AI-native office suite (docs, sheets, slides, pdf, markdown, html)",
   "license": "Apache-2.0",

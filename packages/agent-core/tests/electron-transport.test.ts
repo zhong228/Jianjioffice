@@ -49,8 +49,9 @@ function setup(
     onError: vi.fn(),
   }
   const handle = transport.stream({ system: 'sys', messages: [], tools: [] }, cb)
+  // overloaded retries start a new attempt with a fresh requestId; default to the latest
   const emit = (chunk: Omit<IpcStreamChunk, 'requestId'> & { requestId?: string }) =>
-    listener?.({ requestId: started[0]!.requestId, ...chunk })
+    listener?.({ requestId: started[started.length - 1]!.requestId, ...chunk })
   return { started, cancelled, cb, handle, emit, unsubscribe }
 }
 
@@ -169,24 +170,78 @@ describe('createIpcTransport', () => {
     expect(cb.onError).toHaveBeenCalledWith('Your JianjingOffice credits have been exhausted.')
   })
 
-  it('maps an overloaded error code to the localized busy message', () => {
-    const { cb, emit } = setup(undefined, undefined, undefined, () => 'service busy')
-    emit({
-      type: 'error',
-      error: 'HTTP 429: {"error":{"type":"engine_overloaded_error"}}',
-      errorCode: 'overloaded',
-    })
-    expect(cb.onError).toHaveBeenCalledWith('service busy')
+  it('retries an overloaded gateway quietly, then maps it to the localized busy message', () => {
+    vi.useFakeTimers()
+    try {
+      const { cb, emit, started } = setup(undefined, undefined, undefined, () => 'service busy')
+      const overloaded = () => ({
+        type: 'error' as const,
+        error: 'HTTP 429: engine overloaded',
+        errorCode: 'overloaded' as const,
+      })
+      emit(overloaded()) // attempt 1 → quiet retry in 1.5s
+      expect(cb.onError).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1_500)
+      expect(started).toHaveLength(2)
+      emit(overloaded()) // attempt 2 → quiet retry in 4s
+      vi.advanceTimersByTime(4_000)
+      expect(started).toHaveLength(3)
+      emit(overloaded()) // attempt 3 → give up
+      expect(cb.onError).toHaveBeenCalledTimes(1)
+      expect(cb.onError).toHaveBeenCalledWith('service busy')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it('an overloaded error code without overloadedErrorText falls back to the carried text', () => {
-    const { cb, emit } = setup()
-    emit({
-      type: 'error',
-      error: 'HTTP 429: engine overloaded',
-      errorCode: 'overloaded',
-    })
-    expect(cb.onError).toHaveBeenCalledWith('HTTP 429: engine overloaded')
+  it('an overloaded retry that succeeds runs to done without surfacing an error', () => {
+    vi.useFakeTimers()
+    try {
+      const { cb, emit } = setup()
+      emit({ type: 'error', error: 'HTTP 503: overloaded', errorCode: 'overloaded' })
+      vi.advanceTimersByTime(1_500)
+      emit({ type: 'delta', text: 'ok' })
+      emit({ type: 'done' })
+      expect(cb.onError).not.toHaveBeenCalled()
+      expect(cb.onDelta).toHaveBeenCalledWith('ok')
+      expect(cb.onDone).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not retry an overload once output already reached the UI', () => {
+    vi.useFakeTimers()
+    try {
+      const { cb, emit, started } = setup(undefined, undefined, undefined, () => 'service busy')
+      emit({ type: 'delta', text: 'partial' })
+      emit({ type: 'error', error: 'HTTP 429: engine overloaded', errorCode: 'overloaded' })
+      vi.advanceTimersByTime(10_000)
+      expect(started).toHaveLength(1)
+      expect(cb.onError).toHaveBeenCalledWith('service busy')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('an overloaded error without overloadedErrorText falls back to the carried text after retries', () => {
+    vi.useFakeTimers()
+    try {
+      const { cb, emit } = setup()
+      const overloaded = () => ({
+        type: 'error' as const,
+        error: 'HTTP 429: engine overloaded',
+        errorCode: 'overloaded' as const,
+      })
+      emit(overloaded())
+      vi.advanceTimersByTime(1_500)
+      emit(overloaded())
+      vi.advanceTimersByTime(4_000)
+      emit(overloaded())
+      expect(cb.onError).toHaveBeenCalledWith('HTTP 429: engine overloaded')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('fails the run after prolonged silence; pings re-arm the watchdog', () => {

@@ -19,6 +19,8 @@ import {
   throwIfToolCountOverBudget,
   throwIfToolJsonOverBudget,
   usageCount,
+  ChatChunkJsonFilter,
+  type RecoveredChunk,
   type StreamCallbacks,
 } from './shared'
 
@@ -334,9 +336,24 @@ async function anthropicTurn(
   // emission deferred to stream end: message_delta's stop_reason arrives after all
   // blocks, and a max_tokens stop must mark the last (cut-off) tool call as truncated
   const completedTools: AgentToolCall[] = []
+  // recovers tool calls from gateways that flatten chat chunks into text deltas
+  const chunkFilter = new ChatChunkJsonFilter()
   let stopReason: string | undefined
   let emitted = false
   const turnUsage: AiTokenUsage = {}
+  const emitRecovered = (frames: RecoveredChunk[]) => {
+    for (const frame of frames) {
+      if (frame.text) {
+        emitted = true
+        cb.onDelta(frame.text)
+      }
+      for (const call of frame.toolCalls ?? []) {
+        throwIfToolCountOverBudget(pendingTools.size + completedTools.length + 1, 'anthropic')
+        emitted = true
+        completedTools.push(call)
+      }
+    }
+  }
   for await (const sse of sseDataEvents(response.body, onBytes)) {
     // A truncated frame or a non-JSON keep-alive from a proxy skips that event
     // rather than killing the turn.
@@ -365,8 +382,7 @@ async function anthropicTurn(
       })
     } else if (event.type === 'content_block_delta') {
       if (event.delta?.type === 'text_delta' && event.delta.text) {
-        emitted = true
-        cb.onDelta(event.delta.text)
+        emitRecovered(chunkFilter.push(event.delta.text))
       } else if (event.delta?.type === 'input_json_delta') {
         const pending = pendingTools.get(event.index ?? currentToolIndex)
         if (pending) {
@@ -418,6 +434,7 @@ async function anthropicTurn(
     })
   }
   pendingTools.clear()
+  emitRecovered(chunkFilter.flush())
   const lastTool = completedTools.at(-1)
   if (stopReason === 'max_tokens' && lastTool) lastTool.truncated = true
   for (const call of completedTools) cb.onToolCall(call)

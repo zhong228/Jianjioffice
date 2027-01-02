@@ -76,18 +76,38 @@ export interface IpcTransportOptions<S> {
  * LLM providers (avoids renderer CORS) and streams chunks back per requestId.
  * Each app wires in its own preload bridge and i18n via the options.
  */
+
+/**
+ * Transient capacity failures (errorCode 'overloaded', HTTP 429/503/529 at the
+ * gateway) are retried here with a short backoff instead of surfacing "the AI
+ * service is busy" immediately — a busy gateway recovers in seconds, and the
+ * user should not have to click retry for that. Only clean failures (nothing
+ * streamed to the UI yet) retry; a mid-stream overload would duplicate the
+ * partial output, so it fails as before.
+ */
+const OVERLOADED_RETRY_DELAYS_MS = [1_500, 4_000]
+
 export function createIpcTransport<S>(options: IpcTransportOptions<S>): AgentTransport {
   const timeoutText = () => options.timeoutErrorText?.() ?? options.unknownErrorText()
   const sessionId = crypto.randomUUID()
   return {
     stream(request: AgentStreamRequest, cb) {
-      const requestId = crypto.randomUUID()
       let settled = false
       let silenceTimer: ReturnType<typeof setTimeout> | undefined
+      let retryTimer: ReturnType<typeof setTimeout> | undefined
+      let unsubscribe: (() => void) | undefined
+      // retries reuse the requestId: the failed attempt already unregistered
+      // its controller in the main process, so re-registering under the same
+      // id keeps the chunk filter simple
+      const requestId = crypto.randomUUID()
+      let attempt = 0
+      // whether any visible payload already reached the UI this run
+      let emitted = false
       const settle = () => {
         settled = true
         clearTimeout(silenceTimer)
-        unsubscribe()
+        clearTimeout(retryTimer)
+        unsubscribe?.()
       }
       const fail = (error: string) => {
         if (settled) return
@@ -101,65 +121,98 @@ export function createIpcTransport<S>(options: IpcTransportOptions<S>): AgentTra
           fail(timeoutText())
         }, IPC_STREAM_SILENCE_TIMEOUT_MS)
       }
-      const unsubscribe = options.onStream((chunk) => {
-        if (chunk.requestId !== requestId || settled) return
-        if (chunk.type === 'ping') {
-          armSilence()
-        } else if (chunk.type === 'delta') {
-          armSilence()
-          cb.onDelta(chunk.text ?? '')
-        } else if (chunk.type === 'reasoning') {
-          armSilence()
-          if (chunk.text) cb.onReasoning?.(chunk.text)
-        } else if (chunk.type === 'tool-call') {
-          armSilence()
-          if (chunk.toolCall) cb.onToolCall(chunk.toolCall)
-        } else if (chunk.type === 'usage') {
-          armSilence()
-          if (chunk.usage) cb.onUsage?.(chunk.usage)
-        } else if (chunk.type === 'done') {
-          settle()
-          if (chunk.stopReason) cb.onStopReason?.(chunk.stopReason)
-          cb.onDone()
-        } else if (chunk.type === 'error') {
-          settle()
-          cb.onError(
-            chunk.errorCode === 'timeout'
-              ? timeoutText()
-              : chunk.errorCode === 'credits'
-                ? (options.creditsErrorText?.() ?? chunk.error ?? options.unknownErrorText())
-                : chunk.errorCode === 'network'
-                  ? (options.networkErrorText?.() ?? chunk.error ?? options.unknownErrorText())
-                  : chunk.errorCode === 'overloaded'
-                    ? (options.overloadedErrorText?.() ?? chunk.error ?? options.unknownErrorText())
-                    : chunk.errorCode === 'region'
-                      ? (options.regionErrorText?.() ?? chunk.error ?? options.unknownErrorText())
-                      : (chunk.error ?? options.unknownErrorText()),
-          )
-        } else {
-          // A chunk kind this build predates must not kill the run; traffic proves it is alive.
-          armSilence()
-        }
-      })
-      armSilence()
-      try {
-        // a rejected/thrown start would otherwise leave the run pending until the watchdog
-        Promise.resolve(
-          options.start({
-            requestId,
-            sessionId,
-            settings: options.getSettings(),
-            system: request.system,
-            messages: request.messages,
-            tools: request.tools,
-          }),
-        ).catch((err: unknown) => {
-          fail(err instanceof Error ? err.message : options.unknownErrorText())
+      const localizedError = (chunk: IpcStreamChunk): string =>
+        chunk.errorCode === 'timeout'
+          ? timeoutText()
+          : chunk.errorCode === 'credits'
+            ? (options.creditsErrorText?.() ?? chunk.error ?? options.unknownErrorText())
+            : chunk.errorCode === 'network'
+              ? (options.networkErrorText?.() ?? chunk.error ?? options.unknownErrorText())
+              : chunk.errorCode === 'overloaded'
+                ? (options.overloadedErrorText?.() ?? chunk.error ?? options.unknownErrorText())
+                : chunk.errorCode === 'region'
+                  ? (options.regionErrorText?.() ?? chunk.error ?? options.unknownErrorText())
+                  : (chunk.error ?? options.unknownErrorText())
+      const startAttempt = () => {
+        unsubscribe?.()
+        unsubscribe = options.onStream((chunk) => {
+          if (chunk.requestId !== requestId || settled) return
+          if (chunk.type === 'ping') {
+            armSilence()
+          } else if (chunk.type === 'delta') {
+            armSilence()
+            if (chunk.text) emitted = true
+            cb.onDelta(chunk.text ?? '')
+          } else if (chunk.type === 'reasoning') {
+            armSilence()
+            if (chunk.text) cb.onReasoning?.(chunk.text)
+          } else if (chunk.type === 'tool-call') {
+            armSilence()
+            if (chunk.toolCall) {
+              emitted = true
+              cb.onToolCall(chunk.toolCall)
+            }
+          } else if (chunk.type === 'usage') {
+            armSilence()
+            if (chunk.usage) cb.onUsage?.(chunk.usage)
+          } else if (chunk.type === 'done') {
+            settle()
+            if (chunk.stopReason) cb.onStopReason?.(chunk.stopReason)
+            cb.onDone()
+          } else if (chunk.type === 'error') {
+            // A busy gateway clears up in seconds: retry quietly while nothing
+            // has been shown yet, so the user sees the edit happen instead of
+            // an error card with a manual retry button.
+            if (
+              chunk.errorCode === 'overloaded' &&
+              !emitted &&
+              attempt < OVERLOADED_RETRY_DELAYS_MS.length
+            ) {
+              attempt += 1
+              clearTimeout(silenceTimer)
+              unsubscribe?.()
+              unsubscribe = undefined
+              retryTimer = setTimeout(
+                () => {
+                  if (!settled) startAttempt()
+                },
+                OVERLOADED_RETRY_DELAYS_MS[attempt - 1],
+              )
+              return
+            }
+            settle()
+            cb.onError(localizedError(chunk))
+          } else {
+            // A chunk kind this build predates must not kill the run; traffic proves it is alive.
+            armSilence()
+          }
         })
-      } catch (err) {
-        fail(err instanceof Error ? err.message : options.unknownErrorText())
+        armSilence()
+        try {
+          // a rejected/thrown start would otherwise leave the run pending until the watchdog
+          Promise.resolve(
+            options.start({
+              requestId,
+              sessionId,
+              settings: options.getSettings(),
+              system: request.system,
+              messages: request.messages,
+              tools: request.tools,
+            }),
+          ).catch((err: unknown) => {
+            fail(err instanceof Error ? err.message : options.unknownErrorText())
+          })
+        } catch (err) {
+          fail(err instanceof Error ? err.message : options.unknownErrorText())
+        }
       }
-      return { cancel: () => options.cancel(requestId) }
+      startAttempt()
+      return {
+        cancel: () => {
+          settle()
+          options.cancel(requestId)
+        },
+      }
     },
   }
 }

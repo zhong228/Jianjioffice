@@ -514,3 +514,154 @@ export const OPENAI_REASONING_SIGNATURE_PREFIX = 'oai-rs:'
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
+
+// ---- flattened chat-chunk recovery ----
+
+/** What the chunk filter hands back for one pushed text fragment. */
+export interface RecoveredChunk {
+  /** text that is not a chunk frame — show it verbatim */
+  text?: string
+  /** tool calls recovered from a flattened chat-completion frame */
+  toolCalls?: AgentToolCall[]
+}
+
+/**
+ * Cap for one buffered candidate line: a gateway streaming an unbounded
+ * "JSON" line that never completes would otherwise grow the buffer forever.
+ */
+const MAX_CHUNK_LINE_CHARS = 512_000
+
+/**
+ * Recognize a chat-completion chunk (standard or flattened) and pull its
+ * delta payload out. Returns undefined when the object is not chunk-shaped,
+ * so ordinary model-written JSON still reaches the UI as text.
+ */
+export function extractChatChunk(value: unknown): RecoveredChunk | undefined {
+  if (!isPlainObject(value)) return undefined
+  const delta = chunkDeltaOf(value)
+  if (!delta) return undefined
+  const toolCalls: AgentToolCall[] = []
+  const rawCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : []
+  for (const raw of rawCalls) {
+    const call = raw as {
+      id?: unknown
+      function?: { name?: unknown; arguments?: unknown }
+    }
+    const name = typeof call.function?.name === 'string' ? call.function.name : ''
+    if (!name) continue
+    const args = typeof call.function?.arguments === 'string' ? call.function.arguments : ''
+    const { input, error } = parseToolInput(args)
+    toolCalls.push({
+      id: typeof call.id === 'string' && call.id ? call.id : crypto.randomUUID(),
+      name,
+      input,
+      inputError: error,
+    })
+  }
+  const text = openAiContentText(delta.content)
+  if (!toolCalls.length && !text) return {}
+  return {
+    ...(text ? { text } : {}),
+    ...(toolCalls.length ? { toolCalls } : {}),
+  }
+}
+
+/** Accept both the standard `choices[0].delta` and the flattened top-level `delta`. */
+function chunkDeltaOf(value: Record<string, unknown>): Record<string, unknown> | undefined {
+  const direct = value.delta
+  if (isPlainObject(direct) && ('content' in direct || 'tool_calls' in direct)) return direct
+  const choices = Array.isArray(value.choices) ? value.choices : undefined
+  const first = choices?.[0] as Record<string, unknown> | undefined
+  if (isPlainObject(first) && isPlainObject(first.delta)) return first.delta
+  return undefined
+}
+
+/**
+ * Some gateways degrade on tool-calling turns: instead of forwarding the
+ * structured tool_calls deltas they flatten each upstream chat chunk into a
+ * *text* delta (the panel then shows raw `{"index":0,"finish_reason":...}`
+ * JSON and the requested edit never runs). The filter watches the text
+ * stream line-wise; a line that parses as a chunk frame is converted back
+ * into tool calls / content, everything else passes through untouched with
+ * no buffering delay for ordinary prose.
+ */
+export class ChatChunkJsonFilter {
+  /** candidate chunk line being assembled, or null while in plain mode */
+  private pending: string | null = null
+  private atLineStart = true
+
+  push(text: string): RecoveredChunk[] {
+    const out: RecoveredChunk[] = []
+    let rest = text
+    if (this.pending !== null) {
+      const nl = rest.indexOf('\n')
+      if (nl === -1) {
+        this.pending += rest
+        this.guardPending(out)
+        return out
+      }
+      this.pending += rest.slice(0, nl)
+      rest = rest.slice(nl + 1)
+      this.resolvePending(out)
+    }
+    while (rest) {
+      if (this.atLineStart && /^\s*\{/.test(rest)) {
+        const nl = rest.indexOf('\n')
+        if (nl === -1) {
+          this.pending = rest
+          this.guardPending(out)
+          return out
+        }
+        this.pending = rest.slice(0, nl)
+        rest = rest.slice(nl + 1)
+        this.resolvePending(out)
+        continue
+      }
+      const nl = rest.indexOf('\n')
+      if (nl === -1) {
+        out.push({ text: rest })
+        this.atLineStart = false
+        break
+      }
+      out.push({ text: rest.slice(0, nl + 1) })
+      this.atLineStart = true
+      rest = rest.slice(nl + 1)
+    }
+    return out
+  }
+
+  /** Stream ended: resolve the held line — a whole frame without its newline still runs. */
+  flush(): RecoveredChunk[] {
+    if (this.pending === null) return []
+    const line = this.pending
+    this.pending = null
+    const parsed = parseJson(line.trim())
+    const recovered = parsed !== undefined ? extractChatChunk(parsed) : undefined
+    if (recovered) return [recovered]
+    return [{ text: line }]
+  }
+
+  private guardPending(out: RecoveredChunk[]): void {
+    if (this.pending !== null && this.pending.length > MAX_CHUNK_LINE_CHARS) {
+      const line = this.pending
+      this.pending = null
+      out.push({ text: line })
+    }
+  }
+
+  private resolvePending(out: RecoveredChunk[]): void {
+    const line = this.pending ?? ''
+    this.pending = null
+    const parsed = parseJson(line.trim())
+    const recovered = parsed !== undefined ? extractChatChunk(parsed) : undefined
+    if (recovered) {
+      out.push(recovered)
+      this.atLineStart = true
+    } else {
+      // valid JSON of another shape, or a line that merely starts with `{`
+      // (pretty-printed model output) — never swallow it
+      out.push({ text: `${line}\n` })
+      this.atLineStart = true
+    }
+  }
+}

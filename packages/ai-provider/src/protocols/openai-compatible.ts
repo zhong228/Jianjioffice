@@ -18,6 +18,8 @@ import {
   throwIfToolCountOverBudget,
   throwIfToolJsonOverBudget,
   openAiUsage,
+  ChatChunkJsonFilter,
+  type RecoveredChunk,
   type StreamCallbacks,
 } from './shared'
 import type { AiTokenUsage } from '../types'
@@ -290,6 +292,28 @@ async function openAiCompatibleTurn(
   let turnUsage: AiTokenUsage | undefined
   // splits inline <think> blocks that arrive inside content deltas
   const thinkFilter = new ThinkTagFilter()
+  // recovers tool calls from gateways that flatten chat chunks into text deltas
+  const chunkFilter = new ChatChunkJsonFilter()
+  const emitRecovered = (frames: RecoveredChunk[]) => {
+    for (const frame of frames) {
+      if (frame.text) {
+        const parts = thinkFilter.push(frame.text)
+        if (parts.reasoning) {
+          emitted = true
+          cb.onReasoningDelta?.(parts.reasoning)
+        }
+        if (parts.text) {
+          emitted = true
+          cb.onDelta(parts.text)
+        }
+      }
+      for (const call of frame.toolCalls ?? []) {
+        throwIfToolCountOverBudget(pendingTools.size + 1, 'openai-compatible')
+        emitted = true
+        cb.onToolCall(call)
+      }
+    }
+  }
   const flushTools = () => {
     const entries = [...pendingTools.entries()].sort(([a], [b]) => a - b)
     const lastIndex = entries.at(-1)?.[0]
@@ -350,17 +374,7 @@ async function openAiCompatibleTurn(
     if (choice.delta?.content) {
       // Same array-of-parts shape as the JSON body path above.
       const text = openAiContentText(choice.delta.content)
-      if (text) {
-        const parts = thinkFilter.push(text)
-        if (parts.reasoning) {
-          emitted = true
-          cb.onReasoningDelta?.(parts.reasoning)
-        }
-        if (parts.text) {
-          emitted = true
-          cb.onDelta(parts.text)
-        }
-      }
+      if (text) emitRecovered(chunkFilter.push(text))
     }
     for (const tc of choice.delta?.tool_calls ?? []) {
       if (!pendingTools.has(tc.index)) {
@@ -397,7 +411,8 @@ async function openAiCompatibleTurn(
       flushTools()
     }
   }
-  // release whatever the think-tag filter held back for a possible tag boundary
+  // release whatever the filters held back for a possible tag/chunk boundary
+  emitRecovered(chunkFilter.flush())
   const tail = thinkFilter.flush()
   if (tail.reasoning) {
     emitted = true
